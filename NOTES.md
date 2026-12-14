@@ -38,7 +38,7 @@ These trees were consulted. Pins are the commits used while working on this read
 
 jith's included source archive identifies upstream libfprint commit `c1937b9`. That commit differs from the Hydrogell pin above.
 
-Upstream libfprint files in this tree, including its readme (`README`), news, and CI definitions, stay attributed to that project. That `README` is historical. Its line calling `27c6:55a4` unsupported is the upstream status. The test record for this package is [README.md](README.md). GitLab CI here is not the test that was run on this laptop.
+Upstream libfprint files in this tree, including its readme (`README`), news, and CI definitions, stay attributed to that project. That `README` is historical. Its line calling `27c6:55a4` unsupported is the upstream status. The test record for this package is [README.md](README.md). GitLab CI here is not the test that was run on this laptop. GitHub Actions in `.github/workflows/build.yml` compiles `goodixtls55x4` on Ubuntu 24.04 and checks the OpenCV 4.6 sonames. It does not compare that binary with the laptop library pin. A rebuild gets a different GNU build-id.
 
 `tests/` still contains upstream `.pcapng` and `.ioctl` captures for other libfprint readers. `libfprint/sigfm/tests-embedded.hpp` still contains that project's AES3500 test frame. Those files are not a fingerprint image from this laptop, and they were not produced by this reader.
 

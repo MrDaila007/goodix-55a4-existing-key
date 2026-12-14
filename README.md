@@ -40,6 +40,8 @@ The credentials file is yours: exactly 64 bytes, mode `0600`, not a symlink. Thi
 
 Until a release asset is published, choose 2 or pass `--build`. `--check` without a credentials file can be run without root.
 
+GitHub Actions compiles this tree on Ubuntu 24.04 with those Meson flags and checks the three OpenCV 4.6 sonames. That rebuild is not the tested library: its SHA-256 differs because the build id differs. The pin in `setup.sh` stays the library that was tried on the laptop below.
+
 ## Tested laptop
 
 The test was one machine, not a compatibility list.

@@ -1,0 +1,45 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  library:
+    name: Ubuntu 24.04 library
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Ubuntu 24.04 build packages
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            meson ninja-build pkg-config gcc g++ \
+            libglib2.0-dev libgusb-dev libgudev-1.0-dev libnss3-dev \
+            libpixman-1-dev libcairo2-dev libssl-dev libopencv-dev doctest-dev \
+            binutils
+
+      - name: Build the 55x4 library
+        run: |
+          meson setup build --buildtype=release \
+            -Ddrivers=goodixtls55x4 -Dintrospection=false -Ddoc=false
+          ninja -C build libfprint/libfprint-2.so.2.0.0
+
+      - name: Check the OpenCV 4.6 sonames
+        run: |
+          lib=build/libfprint/libfprint-2.so.2.0.0
+          test -f "$lib"
+          for soname in libopencv_core.so.406 libopencv_imgproc.so.406 libopencv_features2d.so.406; do
+            readelf -d "$lib" | grep -F -q "[$soname]"
+          done
+          if readelf -d "$lib" | grep -F -q "[libopencv_imgcodecs"; then
+            echo "This library links libopencv_imgcodecs. The tested build does not." >&2
+            exit 1
+          fi
+          # A rebuild gets a new GNU build-id, so this hash is not the laptop pin in setup.sh.
+          sha256sum "$lib"
