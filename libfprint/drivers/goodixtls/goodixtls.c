@@ -1,0 +1,185 @@
+// Goodix Tls driver for libfprint
+
+// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
+// Copyright (C) 2021 Matthieu CHARETTE <matthieu.charette@gmail.com>
+
+// This library is free software; you can redistribute it and/or
+// modify it under the terms of the GNU Lesser General Public
+// License as published by the Free Software Foundation; either
+// version 2.1 of the License, or (at your option) any later version.
+
+// This library is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// Lesser General Public License for more details.
+
+// You should have received a copy of the GNU Lesser General Public
+// License along with this library; if not, write to the Free Software
+// Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <glib.h>
+#include <netinet/in.h>
+#include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/tls1.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+
+#include "drivers_api.h"
+#include "fp-device.h"
+#include "fpi-device.h"
+#include "glibconfig.h"
+#include "goodix.h"
+#include "goodixtls.h"
+
+static GError *
+err_from_ssl (void)
+{
+  unsigned long code = ERR_get_error ();
+  const char *msg = ERR_reason_error_string (code);
+  return g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED,
+                              msg ? msg : "TLS operation failed");
+}
+
+static unsigned int
+tls_server_psk_server_callback (SSL           *ssl,
+                                const char    *identity,
+                                unsigned char *psk,
+                                unsigned int   max_psk_len)
+{
+  return goodix_existing_psk_callback (ssl, identity, psk, max_psk_len);
+}
+
+static SSL_CTX *
+tls_server_create_ctx (void)
+{
+  const SSL_METHOD *method;
+
+  method = TLS_server_method ();
+
+  SSL_CTX *ctx = SSL_CTX_new (method);
+
+    return ctx;
+}
+
+static void tls_server_config_ctx(SSL_CTX* ctx)
+{
+    SSL_CTX_set_ecdh_auto(ctx, 1);
+    SSL_CTX_set_dh_auto(ctx, 1);
+    SSL_CTX_set_cipher_list(ctx, "ALL");
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_psk_server_callback(ctx, tls_server_psk_server_callback);
+}
+
+int goodix_tls_client_send(GoodixTlsServer* self, guint8* data, guint16 length)
+{
+    return send(self->client_fd, data, length, MSG_NOSIGNAL);
+}
+int goodix_tls_client_recv(GoodixTlsServer* self, guint8* data, guint16 length) {
+    return read(self->client_fd, data, length * sizeof(guint8));
+}
+
+int goodix_tls_server_receive(GoodixTlsServer* self, guint8* data,
+                              guint32 length, GError** error)
+{
+    int retr = SSL_read(self->ssl_layer, data, length * sizeof(guint8));
+    if (retr <= 0) {
+        *error = err_from_ssl();
+    }
+    return retr;
+}
+
+static void tls_config_ssl(SSL* ssl)
+{
+    SSL_set_min_proto_version(ssl, TLS1_2_VERSION);
+    SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
+    SSL_set_psk_server_callback(ssl, tls_server_psk_server_callback);
+    SSL_set_cipher_list(ssl, "ALL");
+}
+
+
+static void *
+goodix_tls_init_serve (void *me)
+{
+  GoodixTlsServer *self = me;
+
+  fp_dbg ("TLS server waiting to accept...");
+  int retr = SSL_accept (self->ssl_layer);
+
+  g_atomic_int_set (&self->accept_result, retr == 1 ? 1 : -1);
+  return NULL;
+}
+
+gboolean
+goodix_tls_server_deinit (GoodixTlsServer *self, GError **error)
+{
+  /* Wake SSL_accept on failure before releasing the SSL object. */
+  shutdown (self->sock_fd, SHUT_RD);
+  pthread_join (self->serve_thread, NULL);
+  SSL_free (self->ssl_layer);
+  OPENSSL_cleanse (&self->existing_credentials, sizeof (self->existing_credentials));
+
+  close (self->client_fd);
+  close (self->sock_fd);
+
+  SSL_CTX_free (self->ssl_ctx);
+
+  return TRUE;
+}
+
+gboolean
+goodix_tls_server_init (GoodixTlsServer *self, GError **error)
+{
+  int socks[2] = {-1, -1};
+  const struct timeval timeout = { .tv_sec = 3 };
+
+  self->ssl_ctx = tls_server_create_ctx ();
+  if (!self->ssl_ctx)
+    goto ssl_error;
+  tls_server_config_ctx (self->ssl_ctx);
+  self->ssl_layer = SSL_new (self->ssl_ctx);
+  if (!self->ssl_layer)
+    goto ssl_error;
+  SSL_set_app_data (self->ssl_layer, self->has_existing_credentials ? &self->existing_credentials : NULL);
+  tls_config_ssl (self->ssl_layer);
+
+  if (socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, socks) < 0 ||
+      setsockopt (socks[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout)) < 0 ||
+      setsockopt (socks[1], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout)) < 0 ||
+      setsockopt (socks[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout)) < 0)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "Cannot configure Goodix TLS socket pair");
+      goto fail;
+    }
+  self->sock_fd = socks[0];
+  self->client_fd = socks[1];
+  if (SSL_set_fd (self->ssl_layer, self->sock_fd) != 1)
+    goto ssl_error;
+  if (pthread_create (&self->serve_thread, NULL, goodix_tls_init_serve, self) != 0)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "Cannot start Goodix TLS worker");
+      goto fail;
+    }
+  return TRUE;
+
+ssl_error:
+  g_propagate_error (error, err_from_ssl ());
+fail:
+  SSL_free (self->ssl_layer);
+  SSL_CTX_free (self->ssl_ctx);
+  for (guint i = 0; i < G_N_ELEMENTS (socks); i++)
+    if (socks[i] >= 0)
+      close (socks[i]);
+  OPENSSL_cleanse (&self->existing_credentials, sizeof (self->existing_credentials));
+  return FALSE;
+}

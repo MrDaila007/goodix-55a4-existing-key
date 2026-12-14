@@ -1,0 +1,7 @@
+*.o
+*.swp
+_build
+*.pgm
+build
+__pycache__/
+*.pyc
