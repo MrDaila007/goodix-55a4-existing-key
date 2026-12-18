@@ -333,6 +333,8 @@ void goodix_send_preset_psk_read (FpDevice                   *dev,
                                   GoodixPresetPskReadCallback callback,
                                   gpointer                    user_data);
 
+gboolean goodix_ack_had_no_config (FpDevice *dev);
+
 void goodix_send_read_otp (FpDevice             *dev,
                            GoodixDefaultCallback callback,
                            gpointer              user_data);

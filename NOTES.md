@@ -4,7 +4,9 @@ What this tree was tried on, what it does, and what it leaves out. The laptop an
 
 ## Scope
 
-The driver uses an existing Windows-provisioned key from a file on the host. It does not write a key, firmware, or fingerprint template to the sensor. It does not upload a configuration. Password login is left in place. The script does not edit PAM.
+The driver uses an existing Windows-provisioned key from a file on the host. It does not write a key, firmware, or fingerprint template to the sensor. Password login is left in place. The script does not edit PAM.
+
+A scan that returns a detection measurement does not upload a configuration. If the first detection command times out after the sensor says it has no configuration, the driver reads the OTP, uploads that calibration once for the open, and retries detection. A second timeout in the same open is not followed by another upload.
 
 One laptop was tested. That is not a compatibility list. A few rejected touches are not a false-accept rate.
 
@@ -20,7 +22,7 @@ At close the driver attempts lamp-off (`01 00 32`) once, only if lamp-on succeed
 
 On this machine the tested sessions received that acknowledgement: the button blinked green, stayed green while the session waited, and was white after the session closed. A lost acknowledgement was not part of those sessions. A log line `Invalid protocol command: 0xae` after lamp-on is the lamp command's own follow-up message. The scan still completed. This tree does not wait for that message and does not send another lamp payload to silence it.
 
-A version read on this reader returned `GF3268_RTSEC_APP_10062`. An earlier read, before one configuration upload that this package does not repeat, returned `GF3208_RTSEC_APP_10062`. Both names are stored in the same 10062 firmware image. Do not flash the reader to change the reported name. Readable version, key status, and OTP are not the whole nonvolatile image.
+A version read on this reader returned `GF3268_RTSEC_APP_10062` while detection was completing, and `GF3208_RTSEC_APP_10062` after a boot that left the sensor without that calibration. Both names are stored in the same 10062 firmware image. Do not flash the reader to change the reported name. Readable version, key status, and OTP are not the whole nonvolatile image. The one upload described above is what restored detection after that boot. It does not run again while detection keeps completing.
 
 The driver's id table also contains `27c6:55b4`. That id was not part of this test. `setup.sh` refuses any other Goodix id. Before it installs build packages or compiles, `scripts/preflight.py` reads the firmware version, the existing key status with the driver's 12-byte preset-PSK request, and the OTP length, then starts TLS with the caller's own key file. That TLS server accepts only `PSK-AES128-CBC-SHA256`. The driver allows the TLS 1.2 cipher list `ALL`. A match on those reads is a fit check for this driver, not an image capture, and not a copy of the whole firmware image. The script does not send a key write, a firmware write, or a template.
 

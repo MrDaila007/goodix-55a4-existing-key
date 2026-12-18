@@ -21,6 +21,8 @@
 // reset on close, so a close cannot destroy that timer twice.
 // Count lamp-on only after USB OUT succeeds so a lost acknowledgement
 // cannot cause a second lamp-on command.
+// Changed 2026-12-18: remember whether the current command's acknowledgement
+// said the MCU has no config, so a timed-out detection can upload once.
 
 #include "fpi-log.h"
 #include "fpi-ssm.h"
@@ -50,6 +52,7 @@ typedef struct
 
   gboolean            ack;
   gboolean            reply;
+  gboolean            ack_no_config;
 
   GoodixCmdCallback   callback;
   gpointer            user_data;
@@ -317,6 +320,8 @@ goodix_receive_ack (FpDevice *dev, guint8 *data, guint16 length,
       fp_warn ("Didn't excpect an ACK for command: 0x%02x", priv->cmd);
       return;
     }
+
+  priv->ack_no_config = ack->has_no_config ? TRUE : FALSE;
 
   if (!priv->reply)
     {
@@ -589,6 +594,8 @@ goodix_send_protocol (
     }
 
   fp_dbg ("Running command: 0x%02x", cmd);
+
+  priv->ack_no_config = FALSE;
 
   if (timeout_ms)
     priv->timeout = fpi_device_add_timeout (
@@ -1246,6 +1253,16 @@ goodix_send_tls_successfully_established (FpDevice          *dev,
   goodix_send_protocol (dev, GOODIX_CMD_TLS_SUCCESSFULLY_ESTABLISHED,
                         (guint8 *) &payload, sizeof (payload), NULL, TRUE,
                         GOODIX_TIMEOUT, FALSE, NULL, NULL);
+}
+
+gboolean
+goodix_ack_had_no_config (FpDevice *dev)
+{
+  FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (dev);
+  FpiDeviceGoodixTlsPrivate *priv =
+    fpi_device_goodixtls_get_instance_private (self);
+
+  return priv->ack_no_config;
 }
 
 void

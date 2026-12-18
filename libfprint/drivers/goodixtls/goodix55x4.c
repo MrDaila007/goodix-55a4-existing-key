@@ -23,6 +23,9 @@
 // that open closes. Retry a busy channel and record lamp-on only after USB OUT
 // succeeds, even if the acknowledgement is lost. Debug frame dumps are removed.
 // A failed USB claim or release is reported to libfprint.
+// Changed 2026-12-18: when the first detection command times out after an
+// acknowledgement that the MCU has no config, read OTP, upload that
+// calibration once, and retry detection. A measurement does not upload.
 
 #include "fp-device.h"
 #include "fp-image-device.h"
@@ -166,6 +169,7 @@ struct _FpiDeviceGoodixTls55X4 {
   gboolean deactivating;
   gboolean rearm_after_lift; // identify: unclear capture ignored, wait and re-arm
   gboolean lamp_on; // one on while this open is waiting; one off at close
+  gboolean config_recovery_used; // one OTP read and 0x90 per open
   GSource *lamp_retry;
   guint lamp_retries;
 
@@ -226,15 +230,15 @@ static gboolean config_set_tag(guint8 *cfg, int sect_byte, guint16 tag,
 
 // OTP decoding from Wbdi.dll _MilanFSerGetTcodeAndDiffFromOtp (0x64530)
 // and _MilanFSerGetFdtOffsetFromOtp (0x64370).
-static void on_read_otp(FpDevice *dev, guint8 *data, guint16 len,
-                        gpointer user_data, GError *error) {
+static gboolean load_config_from_otp(FpDevice *dev, guint8 *data, guint16 len,
+                                     gpointer user_data, GError *error) {
   FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
   guint16 tcode = GOODIX55X4_DEFAULT_TCODE, delta = GOODIX55X4_DEFAULT_DELTA;
   guint8 offset = 0;
 
   if (error) {
     fpi_ssm_mark_failed(user_data, error);
-    return;
+    return FALSE;
   }
 
   memcpy(self->config, goodix_55x4_config, sizeof(self->config));
@@ -272,7 +276,7 @@ static void on_read_otp(FpDevice *dev, guint8 *data, guint16 len,
   if (offset > 0)
     config_set_tag(self->config, 5, 0x56, offset + 8, TRUE);
   config_fix_checksum(self->config);
-  fpi_ssm_next_state(user_data);
+  return TRUE;
 }
 
 static void check_firmware_version(FpDevice *dev, gchar *firmware,
@@ -949,10 +953,62 @@ static guint32 fdt_sum(FpiDeviceGoodixTls55X4 *self) {
   return sum;
 }
 
+static void on_config_recovery_uploaded(FpDevice *dev, gboolean success,
+                                        gpointer user_data, GError *error) {
+  FpiSsm *ssm = user_data;
+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
+
+  if (self->deactivating) {
+    if (error)
+      g_error_free(error);
+    fpi_ssm_mark_completed(ssm);
+    return;
+  }
+  if (error) {
+    fpi_ssm_mark_failed(ssm, error);
+    return;
+  }
+  if (!success) {
+    fpi_ssm_mark_failed(ssm, g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                                         "failed to upload mcu config"));
+    return;
+  }
+  g_print("Configuration uploaded; retrying detection\n");
+  fpi_ssm_jump_to_state(ssm, SCAN_STAGE_FDT_MANUAL);
+}
+
+static void on_config_recovery_otp(FpDevice *dev, guint8 *data, guint16 len,
+                                   gpointer user_data, GError *error) {
+  FpiSsm *ssm = user_data;
+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
+
+  if (!load_config_from_otp(dev, data, len, ssm, error))
+    return;
+  if (self->deactivating) {
+    fpi_ssm_mark_completed(ssm);
+    return;
+  }
+  g_print("Uploading calibrated Device Config\n");
+  goodix_send_upload_config_mcu(dev, self->config, sizeof(self->config), NULL,
+                                on_config_recovery_uploaded, ssm);
+}
+
 static gboolean fdt_read_ok(FpDevice *dev, FpiSsm *ssm, guint8 *data,
                             guint16 len, GError *err) {
   FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
   if (err) {
+    // The first detection command is the only stage that has been seen to
+    // time out when the acknowledgement says the MCU has no config.
+    if (fpi_ssm_get_cur_state(ssm) == SCAN_STAGE_FDT_MANUAL &&
+        !self->config_recovery_used && !self->deactivating &&
+        g_error_matches(err, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) &&
+        goodix_ack_had_no_config(dev)) {
+      self->config_recovery_used = TRUE;
+      g_print("Detection timed out without configuration; reading calibration\n");
+      g_error_free(err);
+      goodix_send_read_otp(dev, on_config_recovery_otp, ssm);
+      return FALSE;
+    }
     fpi_ssm_mark_failed(ssm, err);
     return FALSE;
   }
@@ -1544,7 +1600,9 @@ static void dev_deinit(FpImageDevice *img_dev) {
 
 static void dev_activate(FpImageDevice *img_dev) {
   FpDevice *dev = FP_DEVICE(img_dev);
-  FPI_DEVICE_GOODIXTLS55X4(img_dev)->deactivating = FALSE;
+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(img_dev);
+  self->deactivating = FALSE;
+  self->config_recovery_used = FALSE;
 
   fpi_ssm_start(fpi_ssm_new(dev, activate_run_state, ACTIVATE_NUM_STATES),
                 activate_complete);
